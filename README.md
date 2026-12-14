@@ -71,7 +71,7 @@ To compile `distrobuilder` from source, first install the Go programming languag
     sudo dnf install golang gcc debootstrap rsync gnupg2 squashfs-tools git make hivex genisoimage
     ```
 
-NOTE: Distrobuilder requires Go 1.21 or higher, if your distribution doesn't have a recent enough version available, [get it from upstream](https://go.dev/doc/install).
+NOTE: Distrobuilder requires Go 1.26.10 or higher, if your distribution doesn't have a recent enough version available, [get it from upstream](https://go.dev/doc/install).
 
 Second, download the source code of the `distrobuilder` repository (this repository).
 

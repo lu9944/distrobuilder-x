@@ -1,22 +1,28 @@
 # Generic distrobuilder image build workflow.
 #
-# Definition sources (highest priority first):
-#   - definition_b64: base64-encoded YAML (workflow_dispatch inputs are
-#     single-line, so multiline definitions should be encoded with
-#     `base64 -w0 image.yaml`)
-#   - definition_url: an https URL to a raw YAML definition
-#   - definition_path: a definition committed to this repository
+# definition accepts:
+#   - a repository path, e.g. doc/examples/ubuntu-ssh.yaml
+#   - an https URL to a raw YAML definition
+#   - b64:<base64-encoded YAML> for an inline definition
+#     (workflow_dispatch inputs are single-line, hence base64)
 #
 # image_type: incus-container | incus-vm | lxc | rootfs
 # architecture: amd64 | arm64 (arm64 uses GitHub's hosted arm64 runner)
+#
+# Advanced settings are read from repository variables, so they don't clutter
+# the dispatch form:
+#   - DISTROBUILDER_RUNNER_PACKAGES: extra apt packages for the runner
+#   - DISTROBUILDER_OPTIONS: extra `distrobuilder -o key=value` options,
+#     comma separated
 #
 # Notes:
 #   - Image definitions can run arbitrary actions during the build. Only build
 #     definitions you trust.
 #   - VM definitions must include the incus-agent generator (and usually
 #     cloud-init) to support incus exec/file operations.
-#   - Some distributions need extra tools on the runner; use runner_packages
-#     to install them (for example arch-install-scripts, dnf or zypper).
+#   - Some distributions need extra tools on the runner; set
+#     DISTROBUILDER_RUNNER_PACKAGES (for example arch-install-scripts, dnf
+#     or zypper).
 #   - Large VM images may exceed GitHub Release's per-asset size limit.
 
 name: Build image Pro
@@ -24,18 +30,10 @@ name: Build image Pro
 on:
   workflow_dispatch:
     inputs:
-      definition_path:
-        description: "仓库内的镜像定义路径（默认 doc/examples/ubuntu-ssh.yaml）"
+      definition:
+        description: "镜像定义：仓库路径、https URL，或 b64:<base64 YAML>"
         type: string
         default: doc/examples/ubuntu-ssh.yaml
-      definition_url:
-        description: "外部 YAML 定义 URL（https，非空时优先于 definition_path）"
-        type: string
-        required: false
-      definition_b64:
-        description: "内联 YAML 定义（base64 编码，非空时优先级最高）"
-        type: string
-        required: false
       image_type:
         description: "构建产物类型"
         type: choice
@@ -52,22 +50,10 @@ on:
           - amd64
           - arm64
         default: amd64
-      runner_packages:
-        description: "额外安装到 runner 的 apt 包（空格或逗号分隔，可留空）"
-        type: string
-        required: false
-      options:
-        description: "额外传给 distrobuilder 的 -o 选项（逗号分隔，例如 image.release=bookworm）"
-        type: string
-        required: false
-      release_tag:
-        description: "发布 Release 使用的 tag（留空自动生成）"
-        type: string
-        required: false
       publish_release:
-        description: "是否发布到 GitHub Release"
+        description: "是否发布到 GitHub Release（默认只上传 artifact）"
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
@@ -83,15 +69,12 @@ jobs:
     timeout-minutes: 360
 
     env:
-      DEFINITION_PATH: ${{ inputs.definition_path }}
-      DEFINITION_URL: ${{ inputs.definition_url }}
-      DEFINITION_B64: ${{ inputs.definition_b64 }}
+      DEFINITION: ${{ inputs.definition }}
       IMAGE_TYPE: ${{ inputs.image_type }}
       ARCH: ${{ inputs.architecture }}
       INCUS_ARCH: ${{ inputs.architecture == 'arm64' && 'aarch64' || 'x86_64' }}
-      RUNNER_PACKAGES: ${{ inputs.runner_packages }}
-      EXTRA_OPTIONS: ${{ inputs.options }}
-      RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+      RUNNER_PACKAGES: ${{ vars.DISTROBUILDER_RUNNER_PACKAGES }}
+      EXTRA_OPTIONS: ${{ vars.DISTROBUILDER_OPTIONS }}
 
     steps:
       - name: Checkout
@@ -104,46 +87,46 @@ jobs:
 
           mkdir -p build out
           definition="build/definition.yaml"
+          input="${DEFINITION:-doc/examples/ubuntu-ssh.yaml}"
 
-          if [ -n "${DEFINITION_B64}" ]; then
-            # The UI only offers single-line inputs, so inline definitions are
-            # normally base64 encoded. Fall back to treating the value as raw
-            # YAML for short, single-line definitions.
-            if ! printf '%s' "${DEFINITION_B64}" | base64 -d > "${definition}" 2>/dev/null; then
-              printf '%s\n' "${DEFINITION_B64}" > "${definition}"
-            fi
-            source="inline"
-          elif [ -n "${DEFINITION_URL}" ]; then
-            case "${DEFINITION_URL}" in
-              https://*) ;;
-              *)
-                echo "::error::definition_url must start with https://"
+          case "${input}" in
+            https://*)
+              curl -fsSL --retry 3 --retry-delay 5 "${input}" -o "${definition}"
+              source="${input}"
+              ;;
+            b64:*)
+              if ! printf '%s' "${input#b64:}" | base64 -d > "${definition}" 2>/dev/null; then
+                echo "::error::Invalid base64 image definition"
                 exit 1
-                ;;
-            esac
-            curl -fsSL --retry 3 --retry-delay 5 "${DEFINITION_URL}" -o "${definition}"
-            source="${DEFINITION_URL}"
-          else
-            display="${DEFINITION_PATH:-doc/examples/ubuntu-ssh.yaml}"
-            path="${display}"
-            workspace="$(realpath "${GITHUB_WORKSPACE}")"
-            if [[ "${path}" != /* ]]; then
-              path="${workspace}/${path}"
-            fi
-            if ! src="$(realpath -e "${path}")"; then
-              echo "::error::Definition not found: ${display}"
+              fi
+              source="inline (base64)"
+              ;;
+            http://*)
+              echo "::error::Only https:// URLs are supported"
               exit 1
-            fi
-            case "${src}" in
-              "${workspace}"/*) ;;
-              *)
-                echo "::error::Definition must be inside the repository: ${display}"
+              ;;
+            *)
+              display="${input}"
+              path="${input}"
+              workspace="$(realpath "${GITHUB_WORKSPACE}")"
+              if [[ "${path}" != /* ]]; then
+                path="${workspace}/${path}"
+              fi
+              if ! src="$(realpath -e "${path}")"; then
+                echo "::error::Definition not found: ${display}"
                 exit 1
-                ;;
-            esac
-            cp "${src}" "${definition}"
-            source="${display}"
-          fi
+              fi
+              case "${src}" in
+                "${workspace}"/*) ;;
+                *)
+                  echo "::error::Definition must be inside the repository: ${display}"
+                  exit 1
+                  ;;
+              esac
+              cp "${src}" "${definition}"
+              source="${display}"
+              ;;
+          esac
 
           if [ ! -s "${definition}" ]; then
             echo "::error::Image definition is empty"
@@ -484,11 +467,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ -n "${RELEASE_TAG_INPUT}" ]; then
-            tag="${RELEASE_TAG_INPUT}"
-          else
-            tag="${IMAGE_NAME}-$(date -u +%Y%m%d-%H%M%S)"
-          fi
+          tag="${IMAGE_NAME}-$(date -u +%Y%m%d-%H%M%S)"
 
           case "${tag}" in
             ''|*[!A-Za-z0-9._-]*)

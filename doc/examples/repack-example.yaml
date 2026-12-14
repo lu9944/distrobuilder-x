@@ -18,7 +18,15 @@ source:
 packages:
   manager: apt
   update: false
-  cleanup: false
+  cleanup: true
+  sets:
+  - packages:
+    - cowsay
+    action: install
+    # pack-incus does not pass ImageTargetUndefined, so untyped package sets
+    # are ignored. Explicitly target containers when repacking.
+    types:
+    - container
 
 files:
 - path: /etc/motd

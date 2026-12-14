@@ -30,6 +30,10 @@
 # definition if you need them; with an empty definition the original metadata
 # is reused unchanged.
 #
+# Note: pack-incus does not pass the "undefined" image target, so package sets
+# in the overlay definition must use `types: [container]` (or [vm]).
+# Untyped package sets are silently ignored when repacking.
+#
 # Advanced settings are read from repository variables:
 #   - DISTROBUILDER_RUNNER_PACKAGES
 #   - DISTROBUILDER_OPTIONS

@@ -19,7 +19,7 @@
 #     to install them (for example arch-install-scripts, dnf or zypper).
 #   - Large VM images may exceed GitHub Release's per-asset size limit.
 
-name: Build image
+name: Build image Pro
 
 on:
   workflow_dispatch:

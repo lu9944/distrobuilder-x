@@ -1,0 +1,552 @@
+# Secondary repack workflow for Incus container images.
+#
+# base_image accepts:
+#   - run:<run_id>[:<artifact_name>]
+#     Download artifacts from a previous run in this repository, e.g.
+#       run:49216830189:distrobuilder-ubuntu-noble-incus-container-amd64
+#       run:49216830189
+#     If the artifact name is omitted, all artifacts of the run are downloaded
+#     and must contain exactly one image pair.
+#   - https://...zip
+#     Download a zip that contains incus.tar.xz and rootfs.squashfs
+#     (for example the bundle produced by "Build image Pro")
+#
+# definition accepts the same syntax as "Build image Pro":
+#   - a repository path, e.g. doc/examples/ubuntu-ssh.yaml
+#   - an https URL to a raw YAML definition
+#   - b64:<base64-encoded YAML>
+# When empty, the workflow only recompresses the rootfs and reuses the
+# original metadata (a pure repack).
+#
+# Only Incus container images (incus.tar.xz + rootfs.squashfs) are supported.
+# When a definition is supplied, it is applied with `distrobuilder pack-incus`,
+# which reruns the definition's package management, generators and actions on
+# top of the base rootfs. Use a definition that only contains your additions
+# (and a valid packages.manager), not the full original definition, unless you
+# intentionally want to replay it.
+#
+# pack-incus also regenerates metadata.yaml and templates from the supplied
+# definition. Include the base image's targets.incus/templates in the
+# definition if you need them; with an empty definition the original metadata
+# is reused unchanged.
+#
+# Advanced settings are read from repository variables:
+#   - DISTROBUILDER_RUNNER_PACKAGES
+#   - DISTROBUILDER_OPTIONS
+
+name: Repack image Pro
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_image:
+        description: "基础镜像：run:<run_id>[:<artifact>] 或 https://...zip"
+        type: string
+        required: true
+      definition:
+        description: "叠加定义：仓库路径、https URL，或 b64:<base64 YAML>（留空则纯重新打包）"
+        type: string
+        required: false
+      architecture:
+        description: "基础镜像架构（必须与镜像一致）"
+        type: choice
+        options:
+          - amd64
+          - arm64
+        default: amd64
+      publish_release:
+        description: "是否发布到 GitHub Release（默认只上传 artifact）"
+        type: boolean
+        default: false
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: repack-image-${{ github.ref }}-${{ inputs.architecture }}
+  cancel-in-progress: true
+
+jobs:
+  repack:
+    name: repack / ${{ inputs.architecture }}
+    runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 360
+
+    env:
+      BASE_IMAGE: ${{ inputs.base_image }}
+      DEFINITION: ${{ inputs.definition }}
+      ARCH: ${{ inputs.architecture }}
+      INCUS_ARCH: ${{ inputs.architecture == 'arm64' && 'aarch64' || 'x86_64' }}
+      GH_TOKEN: ${{ github.token }}
+      RUNNER_PACKAGES: ${{ vars.DISTROBUILDER_RUNNER_PACKAGES }}
+      EXTRA_OPTIONS: ${{ vars.DISTROBUILDER_OPTIONS }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+
+          packages=(
+            squashfs-tools
+            unzip
+            zip
+            xz-utils
+            rsync
+            python3-yaml
+            ca-certificates
+          )
+
+          if [ -n "${RUNNER_PACKAGES}" ]; then
+            read -r -a extra <<< "$(printf '%s' "${RUNNER_PACKAGES}" | tr ',\n' '  ')"
+            packages+=("${extra[@]}")
+          fi
+
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            if sudo apt-get -o Acquire::Retries=5 update &&
+               sudo apt-get -o Acquire::Retries=5 install -y -- "${packages[@]}"; then
+              ok=1
+              break
+            fi
+
+            echo "apt attempt ${attempt} failed, retrying in 15s..."
+            sleep 15
+          done
+
+          if [ "${ok}" -ne 1 ]; then
+            echo "::error::Failed to install build dependencies after 5 attempts."
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build distrobuilder
+        run: make
+
+      - name: Download base image
+        id: base
+        run: |
+          set -euo pipefail
+
+          rm -rf base
+          mkdir -p base out
+
+          case "${BASE_IMAGE}" in
+            run:*)
+              rest="${BASE_IMAGE#run:}"
+              run_id="${rest%%:*}"
+              if [ -z "${run_id}" ]; then
+                echo "::error::Invalid base_image, expected run:<run_id>[:<artifact_name>]"
+                exit 1
+              fi
+
+              if [[ "${rest}" == *:* ]]; then
+                artifact="${rest#*:}"
+                if [ -z "${artifact}" ]; then
+                  echo "::error::Invalid base_image, artifact name is empty"
+                  exit 1
+                fi
+                gh run download "${run_id}" --name "${artifact}" --dir base
+                source="run ${run_id} / ${artifact}"
+              else
+                gh run download "${run_id}" --dir base
+                source="run ${run_id}"
+              fi
+              ;;
+            https://*)
+              curl -fsSL --retry 3 --retry-delay 5 "${BASE_IMAGE}" -o base/image.zip
+              unzip -q base/image.zip -d base
+              rm -f base/image.zip
+              source="${BASE_IMAGE}"
+              ;;
+            *)
+              echo "::error::base_image must be run:<run_id>[:<artifact_name>] or an https://...zip URL"
+              exit 1
+              ;;
+          esac
+
+          mapfile -t metas < <(find base -type f -name incus.tar.xz)
+          mapfile -t roots < <(find base -type f -name rootfs.squashfs)
+          if [ "${#metas[@]}" -ne 1 ] || [ "${#roots[@]}" -ne 1 ]; then
+            echo "::error::Base image must contain exactly one incus.tar.xz and one rootfs.squashfs (only Incus container images are supported)"
+            exit 1
+          fi
+
+          mkdir -p base/image
+          cp "${metas[0]}" base/image/incus.tar.xz
+          cp "${roots[0]}" base/image/rootfs.squashfs
+
+          echo "source=${source}" >> "${GITHUB_OUTPUT}"
+          echo "BASE_IMAGE_SOURCE=${source}" >> "${GITHUB_ENV}"
+          echo "Base image: ${source}"
+
+      - name: Check base image architecture
+        run: |
+          set -euo pipefail
+
+          sudo rm -rf base/meta
+          mkdir -p base/meta
+          sudo tar -xJf base/image/incus.tar.xz -C base/meta
+          sudo chown -R "$(id -u):$(id -g)" base/meta
+
+          if [ ! -f base/meta/metadata.yaml ]; then
+            echo "::error::Base image metadata.yaml is missing"
+            exit 1
+          fi
+
+          base_arch=$(python3 - <<'PY'
+          import yaml
+
+          with open("base/meta/metadata.yaml", encoding="utf-8") as stream:
+              metadata = yaml.safe_load(stream) or {}
+
+          print(metadata.get("architecture", ""))
+          PY
+          )
+
+          echo "Base architecture: ${base_arch}"
+          if [ "${base_arch}" != "${INCUS_ARCH}" ]; then
+            echo "::error::Base image architecture is ${base_arch}, but the selected architecture is ${INCUS_ARCH}"
+            exit 1
+          fi
+
+      - name: Resolve definition
+        id: definition
+        run: |
+          set -euo pipefail
+
+          mkdir -p build
+          definition="build/definition.yaml"
+          rm -f "${definition}"
+
+          if [ -z "${DEFINITION}" ]; then
+            echo "path=" >> "${GITHUB_OUTPUT}"
+            echo "source=(none, pure repack)" >> "${GITHUB_OUTPUT}"
+            echo "DEFINITION_SOURCE=(none, pure repack)" >> "${GITHUB_ENV}"
+            echo "No definition supplied; performing a pure repack"
+            exit 0
+          fi
+
+          case "${DEFINITION}" in
+            https://*)
+              curl -fsSL --retry 3 --retry-delay 5 "${DEFINITION}" -o "${definition}"
+              source="${DEFINITION}"
+              ;;
+            b64:*)
+              if ! printf '%s' "${DEFINITION#b64:}" | base64 -d > "${definition}" 2>/dev/null; then
+                echo "::error::Invalid base64 image definition"
+                exit 1
+              fi
+              source="inline (base64)"
+              ;;
+            http://*)
+              echo "::error::Only https:// URLs are supported"
+              exit 1
+              ;;
+            *)
+              display="${DEFINITION}"
+              path="${display}"
+              workspace="$(realpath "${GITHUB_WORKSPACE}")"
+              if [[ "${path}" != /* ]]; then
+                path="${workspace}/${path}"
+              fi
+              if ! src="$(realpath -e "${path}")"; then
+                echo "::error::Definition not found: ${display}"
+                exit 1
+              fi
+              case "${src}" in
+                "${workspace}"/*) ;;
+                *)
+                  echo "::error::Definition must be inside the repository: ${display}"
+                  exit 1
+                  ;;
+              esac
+              cp "${src}" "${definition}"
+              source="${display}"
+              ;;
+          esac
+
+          if [ ! -s "${definition}" ]; then
+            echo "::error::Image definition is empty"
+            exit 1
+          fi
+
+          echo "path=${definition}" >> "${GITHUB_OUTPUT}"
+          echo "source=${source}" >> "${GITHUB_OUTPUT}"
+          echo "DEFINITION_SOURCE=${source}" >> "${GITHUB_ENV}"
+          echo "Definition: ${source}"
+
+      - name: Validate definition
+        if: ${{ steps.definition.outputs.path != '' }}
+        run: |
+          set -euo pipefail
+
+          args=(validate "${{ steps.definition.outputs.path }}" -o "image.architecture=${INCUS_ARCH}")
+
+          while IFS= read -r opt; do
+            opt="${opt#"${opt%%[![:space:]]*}"}"
+            opt="${opt%"${opt##*[![:space:]]}"}"
+            [ -z "${opt}" ] || args+=(-o "${opt}")
+          done < <(printf '%s\n' "${EXTRA_OPTIONS}" | tr ',' '\n')
+
+          sudo env "PATH=${PATH}" "$(go env GOPATH)/bin/distrobuilder" "${args[@]}"
+
+      - name: Repack image
+        run: |
+          set -euo pipefail
+
+          binary="$(go env GOPATH)/bin/distrobuilder"
+          definition="${{ steps.definition.outputs.path }}"
+
+          opts=(-o "image.architecture=${INCUS_ARCH}")
+          while IFS= read -r opt; do
+            opt="${opt#"${opt%%[![:space:]]*}"}"
+            opt="${opt%"${opt##*[![:space:]]}"}"
+            [ -z "${opt}" ] || opts+=(-o "${opt}")
+          done < <(printf '%s\n' "${EXTRA_OPTIONS}" | tr ',' '\n')
+
+          do_repack() {
+            sudo rm -rf rootfs out || return $?
+            mkdir -p out || return $?
+            sudo unsquashfs -d rootfs base/image/rootfs.squashfs || return $?
+
+            if [ -n "${definition}" ]; then
+              sudo env "PATH=${PATH}" "${binary}" "${opts[@]}" pack-incus \
+                "${definition}" rootfs out \
+                --compression xz \
+                --cache-dir "${RUNNER_TEMP}/distrobuilder/cache" \
+                --timeout 10800 || return $?
+            else
+              sudo mksquashfs rootfs out/rootfs.squashfs -comp xz -noappend || return $?
+              sudo cp base/image/incus.tar.xz out/incus.tar.xz || return $?
+            fi
+          }
+
+          ok=0
+          for attempt in 1 2 3; do
+            echo "::group::Repack attempt ${attempt}"
+            if do_repack; then
+              ok=1
+              echo "::endgroup::"
+              break
+            fi
+
+            echo "::endgroup::"
+            echo "Repack attempt ${attempt} failed, retrying in 30s..."
+            sleep 30
+          done
+
+          if [ "${ok}" -ne 1 ]; then
+            echo "::error::Image repack failed after 3 attempts."
+            exit 1
+          fi
+
+          sudo chown -R "$(id -u):$(id -g)" "${PWD}/out"
+          sudo rm -rf rootfs
+          ls -lh out
+
+      - name: Read image metadata
+        id: meta
+        run: |
+          set -euo pipefail
+
+          sudo rm -rf out/meta
+          mkdir -p out/meta
+          sudo tar -xJf out/incus.tar.xz -C out/meta
+          sudo chown -R "$(id -u):$(id -g)" out/meta
+
+          if [ ! -f out/meta/metadata.yaml ]; then
+            echo "::error::Repacked metadata.yaml is missing"
+            exit 1
+          fi
+
+          python3 - out/meta/metadata.yaml > build/meta.env <<'PY'
+          import re
+          import sys
+
+          import yaml
+
+          try:
+              with open(sys.argv[1], encoding="utf-8") as stream:
+                  metadata = yaml.safe_load(stream) or {}
+          except Exception:
+              metadata = {}
+
+          properties = metadata.get("properties") or {}
+
+          def clean(value, fallback):
+              value = re.sub(r"[^A-Za-z0-9._-]+", "-", str(value or "").strip())
+              value = value.strip("-._")[:60]
+              return value or fallback
+
+          print(f"IMAGE_DISTRO={clean(properties.get('os'), 'image')}")
+          print(f"IMAGE_RELEASE={clean(properties.get('release'), 'unknown')}")
+          print(f"IMAGE_VARIANT={clean(properties.get('variant'), 'default')}")
+          print(f"IMAGE_PROPERTIES_NAME={clean(properties.get('name'), '')}")
+          PY
+
+          # shellcheck disable=SC1091
+          . build/meta.env
+
+          if [ -n "${IMAGE_PROPERTIES_NAME}" ]; then
+            alias_base="${IMAGE_PROPERTIES_NAME}"
+          else
+            alias_base="${IMAGE_DISTRO}-${IMAGE_RELEASE}-${ARCH}"
+          fi
+
+          if [[ "${alias_base}" == *-repack ]]; then
+            IMAGE_ALIAS="${alias_base}"
+          else
+            IMAGE_ALIAS="${alias_base}-repack"
+          fi
+          IMAGE_NAME="distrobuilder-repack-${IMAGE_DISTRO}-${IMAGE_RELEASE}-${ARCH}-$(date -u +%Y%m%d-%H%M%S)"
+
+          {
+            echo "IMAGE_DISTRO=${IMAGE_DISTRO}"
+            echo "IMAGE_RELEASE=${IMAGE_RELEASE}"
+            echo "IMAGE_VARIANT=${IMAGE_VARIANT}"
+            echo "IMAGE_NAME=${IMAGE_NAME}"
+            echo "IMAGE_ALIAS=${IMAGE_ALIAS}"
+          } >> "${GITHUB_ENV}"
+
+          echo "name=${IMAGE_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "alias=${IMAGE_ALIAS}" >> "${GITHUB_OUTPUT}"
+
+          sudo rm -rf out/meta
+          cat build/meta.env
+          echo "IMAGE_NAME=${IMAGE_NAME}"
+          echo "IMAGE_ALIAS=${IMAGE_ALIAS}"
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum incus.tar.xz rootfs.squashfs > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create release bundle
+        run: |
+          set -euo pipefail
+
+          bundle="${RUNNER_TEMP}/bundle"
+          rm -rf "${bundle}"
+          mkdir -p "${bundle}"
+
+          cp out/incus.tar.xz out/rootfs.squashfs out/SHA256SUMS "${bundle}/"
+          if [ -n "${{ steps.definition.outputs.path }}" ]; then
+            cp "${{ steps.definition.outputs.path }}" out/image-definition.yaml
+            cp "${{ steps.definition.outputs.path }}" "${bundle}/image-definition.yaml"
+          fi
+
+          cat > "${bundle}/README.txt" <<EOF
+          Repacked Incus container image: ${IMAGE_DISTRO} ${IMAGE_RELEASE} (${ARCH})
+
+          Base image: ${BASE_IMAGE_SOURCE}
+          Definition: ${DEFINITION_SOURCE}
+
+          Files:
+            incus.tar.xz            Image metadata
+            rootfs.squashfs         Root filesystem
+            SHA256SUMS              Checksums
+            image-definition.yaml   Applied definition (when supplied)
+
+          Verify:
+            sha256sum -c SHA256SUMS
+
+          Import:
+            incus image import incus.tar.xz rootfs.squashfs --alias ${IMAGE_ALIAS}
+
+          Start:
+            incus launch ${IMAGE_ALIAS} mycontainer
+          EOF
+
+          (cd "${bundle}" && zip -1 -r -q "${GITHUB_WORKSPACE}/out/${IMAGE_NAME}.zip" .)
+          ls -lh "out/${IMAGE_NAME}.zip"
+
+      - name: Write job summary
+        run: |
+          set -euo pipefail
+
+          {
+            echo "## Repacked ${IMAGE_DISTRO} ${IMAGE_RELEASE} (${ARCH})"
+            echo
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 基础镜像 | ${BASE_IMAGE_SOURCE} |"
+            echo "| 定义 | ${DEFINITION_SOURCE} |"
+            echo "| 架构 | ${ARCH} (${INCUS_ARCH}) |"
+            echo "| 镜像别名 | ${IMAGE_ALIAS} |"
+            echo
+            echo "### 导入"
+            echo
+            echo '```bash'
+            echo "incus image import incus.tar.xz rootfs.squashfs --alias ${IMAGE_ALIAS}"
+            echo "incus launch ${IMAGE_ALIAS} mycontainer"
+            echo '```'
+            echo
+            echo "### 文件"
+            echo
+            echo '```'
+            ls -lh out
+            echo '```'
+            echo
+            echo "### 下载"
+            echo
+            echo "\`${IMAGE_NAME}.zip\`（包含全部产物、定义和 SHA256SUMS）"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.name }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          tag="${IMAGE_NAME}"
+
+          notes="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "## Repacked ${IMAGE_DISTRO} ${IMAGE_RELEASE} (${ARCH})"
+            echo
+            echo "- Base image: \`${BASE_IMAGE_SOURCE}\`"
+            echo "- Definition: \`${DEFINITION_SOURCE}\`"
+            echo "- Alias: \`${IMAGE_ALIAS}\`"
+            echo
+            echo "See README.txt / image-definition.yaml in the bundle for import instructions."
+          } > "${notes}"
+
+          files=(out/incus.tar.xz out/rootfs.squashfs out/SHA256SUMS "out/${IMAGE_NAME}.zip")
+          if [ -n "${{ steps.definition.outputs.path }}" ]; then
+            files+=(out/image-definition.yaml)
+          fi
+
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" "${files[@]}" --clobber
+          else
+            gh release create "${tag}" "${files[@]}" \
+              --target "${GITHUB_SHA}" \
+              --title "Repacked ${IMAGE_DISTRO} ${IMAGE_RELEASE} (${ARCH})" \
+              --notes-file "${notes}"
+          fi
+
+          {
+            echo "### Release"
+            echo
+            echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${tag}"
+          } >> "${GITHUB_STEP_SUMMARY}"

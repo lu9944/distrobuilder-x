@@ -1,0 +1,30 @@
+# Example overlay definition for the "Repack image Pro" workflow.
+# It applies a custom /etc/motd on top of an existing Ubuntu rootfs.
+# pack-incus regenerates metadata/templates from this definition; add
+# targets.incus/templates here if you need the original image's templates.
+
+image:
+  name: ubuntu-{{ image.release }}-{{ image.architecture_mapped }}-repack
+  distribution: ubuntu
+  release: noble
+  description: Repacked Ubuntu {{ image.release }} image with a custom MOTD
+  expiry: 365d
+
+source:
+  downloader: debootstrap
+  same_as: gutsy
+  url: http://archive.ubuntu.com/ubuntu
+
+packages:
+  manager: apt
+  update: false
+  cleanup: false
+
+files:
+- path: /etc/motd
+  generator: dump
+  content: |-
+    This image was repacked by distrobuilder.
+
+mappings:
+  architecture_map: debian

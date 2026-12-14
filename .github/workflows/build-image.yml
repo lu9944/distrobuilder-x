@@ -9,6 +9,9 @@
 # image_type: incus-container | incus-vm | lxc | rootfs
 # architecture: amd64 | arm64 (arm64 uses GitHub's hosted arm64 runner)
 #
+# To repack an existing Incus container image, see repack-image.yml
+# ("Repack image Pro").
+#
 # Advanced settings are read from repository variables, so they don't clutter
 # the dispatch form:
 #   - DISTROBUILDER_RUNNER_PACKAGES: extra apt packages for the runner

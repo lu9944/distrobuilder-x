@@ -1,0 +1,544 @@
+# Generic distrobuilder image build workflow (Gitea Actions variant).
+#
+# Runner requirements:
+#   - Prefer a host-mode act_runner (or privileged container), because
+#     distrobuilder needs sudo, mount, chroot, debootstrap and mksquashfs.
+#   - Change runs-on below to the label of your act_runner.
+#   - For arm64, use an arm64 runner whose label matches.
+#
+# definition accepts:
+#   - a repository path, e.g. doc/examples/ubuntu-ssh.yaml
+#   - an https URL to a raw YAML definition
+#   - b64:<base64-encoded YAML> for an inline definition
+#     (workflow_dispatch inputs are single-line, hence base64)
+#
+# image_type: incus-container | incus-vm | lxc | rootfs
+# architecture: amd64 | arm64
+#
+# To repack an existing Incus container image, see repack-image.yml
+# ("Repack image Pro").
+#
+# Advanced settings are read from repository variables, so they don't clutter
+# the dispatch form:
+#   - DISTROBUILDER_RUNNER_PACKAGES: extra apt packages for the runner
+#   - DISTROBUILDER_OPTIONS: extra `distrobuilder -o key=value` options,
+#     comma separated
+#
+# Notes:
+#   - Image definitions can run arbitrary actions during the build. Only build
+#     definitions you trust.
+#   - VM definitions must include the incus-agent generator (and usually
+#     cloud-init) to support incus exec/file operations.
+#   - Some distributions need extra tools on the runner; set
+#     DISTROBUILDER_RUNNER_PACKAGES (for example arch-install-scripts, dnf
+#     or zypper).
+#   - Large VM images may exceed Gitea Release's per-asset size limit.
+
+name: Build image Pro
+
+on:
+  workflow_dispatch:
+    inputs:
+      definition:
+        description: "镜像定义：仓库路径、https URL，或 b64:<base64 YAML>"
+        type: string
+        default: doc/examples/ubuntu-ssh.yaml
+      image_type:
+        description: "构建产物类型"
+        type: choice
+        options:
+          - incus-container
+          - incus-vm
+          - lxc
+          - rootfs
+        default: incus-container
+      architecture:
+        description: "目标架构"
+        type: choice
+        options:
+          - amd64
+          - arm64
+        default: amd64
+      publish_release:
+        description: "是否发布到 Gitea Release（默认只上传 artifact）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build:
+    name: ${{ inputs.image_type }} / ${{ inputs.architecture }}
+    # Change this to your act_runner label. Host mode is recommended.
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    env:
+      DEFINITION: ${{ inputs.definition }}
+      IMAGE_TYPE: ${{ inputs.image_type }}
+      ARCH: ${{ inputs.architecture }}
+      INCUS_ARCH: ${{ inputs.architecture == 'arm64' && 'aarch64' || 'x86_64' }}
+      RUNNER_PACKAGES: ${{ vars.DISTROBUILDER_RUNNER_PACKAGES }}
+      EXTRA_OPTIONS: ${{ vars.DISTROBUILDER_OPTIONS }}
+      GITEA_API_URL: ${{ gitea.api_url }}
+      GITEA_REPOSITORY: ${{ gitea.repository }}
+      GITEA_REPOSITORY_URL: ${{ gitea.repositoryUrl }}
+      GITEA_SHA: ${{ gitea.sha }}
+      GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve image definition
+        id: definition
+        run: |
+          set -euo pipefail
+
+          mkdir -p build out
+          definition="build/definition.yaml"
+          input="${DEFINITION:-doc/examples/ubuntu-ssh.yaml}"
+
+          case "${input}" in
+            https://*)
+              curl -fsSL --retry 3 --retry-delay 5 "${input}" -o "${definition}"
+              source="${input}"
+              ;;
+            b64:*)
+              if ! printf '%s' "${input#b64:}" | base64 -d > "${definition}" 2>/dev/null; then
+                echo "::error::Invalid base64 image definition"
+                exit 1
+              fi
+              source="inline (base64)"
+              ;;
+            http://*)
+              echo "::error::Only https:// URLs are supported"
+              exit 1
+              ;;
+            *)
+              display="${input}"
+              path="${input}"
+              workspace="$(realpath "${GITHUB_WORKSPACE}")"
+              if [[ "${path}" != /* ]]; then
+                path="${workspace}/${path}"
+              fi
+              if ! src="$(realpath -e "${path}")"; then
+                echo "::error::Definition not found: ${display}"
+                exit 1
+              fi
+              case "${src}" in
+                "${workspace}"/*) ;;
+                *)
+                  echo "::error::Definition must be inside the repository: ${display}"
+                  exit 1
+                  ;;
+              esac
+              cp "${src}" "${definition}"
+              source="${display}"
+              ;;
+          esac
+
+          if [ ! -s "${definition}" ]; then
+            echo "::error::Image definition is empty"
+            exit 1
+          fi
+
+          echo "path=${definition}" >> "${GITHUB_OUTPUT}"
+          echo "source=${source}" >> "${GITHUB_OUTPUT}"
+          echo "DEFINITION_SOURCE=${source}" >> "${GITHUB_ENV}"
+          echo "Definition: ${source}"
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+
+          packages=(
+            debootstrap
+            gpg
+            rsync
+            squashfs-tools
+            zip
+            xz-utils
+            python3-yaml
+            btrfs-progs
+            dosfstools
+            qemu-utils
+            gdisk
+            e2fsprogs
+          )
+
+          if [ -n "${RUNNER_PACKAGES}" ]; then
+            read -r -a extra <<< "$(printf '%s' "${RUNNER_PACKAGES}" | tr ',\n' '  ')"
+            packages+=("${extra[@]}")
+          fi
+
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            # Ubuntu archive mirrors occasionally return 503; retry a few times.
+            if sudo apt-get -o Acquire::Retries=5 update &&
+               sudo apt-get -o Acquire::Retries=5 install -y -- "${packages[@]}"; then
+              ok=1
+              break
+            fi
+
+            echo "apt attempt ${attempt} failed, retrying in 15s..."
+            sleep 15
+          done
+
+          if [ "${ok}" -ne 1 ]; then
+            echo "::error::Failed to install build dependencies after 5 attempts."
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          # Gitea's cache backend is optional; avoid depending on it.
+          cache: false
+
+      - name: Build distrobuilder
+        run: make
+
+      - name: Validate definition
+        run: |
+          set -euo pipefail
+
+          args=(validate "${{ steps.definition.outputs.path }}" -o "image.architecture=${INCUS_ARCH}")
+
+          while IFS= read -r opt; do
+            opt="${opt#"${opt%%[![:space:]]*}"}"
+            opt="${opt%"${opt##*[![:space:]]}"}"
+            [ -z "${opt}" ] || args+=(-o "${opt}")
+          done < <(printf '%s\n' "${EXTRA_OPTIONS}" | tr ',' '\n')
+
+          sudo env "PATH=${PATH}" "$(go env GOPATH)/bin/distrobuilder" "${args[@]}"
+
+      - name: Build image
+        run: |
+          set -euo pipefail
+
+          binary="$(go env GOPATH)/bin/distrobuilder"
+          definition="${{ steps.definition.outputs.path }}"
+          common=(
+            --cache-dir "${RUNNER_TEMP}/distrobuilder/cache"
+            --sources-dir "${RUNNER_TEMP}/distrobuilder/sources"
+            --keep-sources=false
+            --timeout 10800
+          )
+
+          opts=(-o "image.architecture=${INCUS_ARCH}")
+          while IFS= read -r opt; do
+            opt="${opt#"${opt%%[![:space:]]*}"}"
+            opt="${opt%"${opt##*[![:space:]]}"}"
+            [ -z "${opt}" ] || opts+=(-o "${opt}")
+          done < <(printf '%s\n' "${EXTRA_OPTIONS}" | tr ',' '\n')
+
+          do_build() {
+            case "${IMAGE_TYPE}" in
+              incus-container)
+                sudo env "PATH=${PATH}" "${binary}" "${opts[@]}" build-incus \
+                  "${definition}" "${PWD}/out" "${common[@]}" || return $?
+                ;;
+              incus-vm)
+                if ! grep -q "incus-agent" "${definition}"; then
+                  echo "::warning::VM definition does not mention incus-agent; incus exec/file operations may not work."
+                fi
+                sudo env "PATH=${PATH}" "${binary}" "${opts[@]}" build-incus \
+                  "${definition}" "${PWD}/out" --vm "${common[@]}" || return $?
+                ;;
+              lxc)
+                sudo env "PATH=${PATH}" "${binary}" "${opts[@]}" build-lxc \
+                  "${definition}" "${PWD}/out" --compression xz "${common[@]}" || return $?
+                ;;
+              rootfs)
+                sudo env "PATH=${PATH}" "${binary}" "${opts[@]}" build-dir \
+                  "${definition}" "${PWD}/out/rootfs" --with-post-files "${common[@]}" || return $?
+                sudo tar --numeric-owner --xattrs --acls \
+                  -C "${PWD}/out/rootfs" -cJf "${PWD}/out/rootfs.tar.xz" . || return $?
+                sudo rm -rf "${PWD}/out/rootfs" || return $?
+                ;;
+              *)
+                echo "::error::Unknown image_type: ${IMAGE_TYPE}"
+                return 1
+                ;;
+            esac
+          }
+
+          ok=0
+          for attempt in 1 2 3; do
+            echo "::group::Build attempt ${attempt}"
+            if do_build; then
+              ok=1
+              echo "::endgroup::"
+              break
+            fi
+
+            echo "::endgroup::"
+            echo "Build attempt ${attempt} failed, retrying in 30s..."
+            rm -rf out
+            mkdir -p out
+            sleep 30
+          done
+
+          if [ "${ok}" -ne 1 ]; then
+            echo "::error::Image build failed after 3 attempts."
+            exit 1
+          fi
+
+          # distrobuilder runs as root, so hand the output back to the runner
+          # user for the checksum, bundle and upload steps.
+          sudo chown -R "$(id -u):$(id -g)" "${PWD}/out"
+          ls -lh out
+
+      - name: Read image metadata
+        id: meta
+        run: |
+          set -euo pipefail
+
+          python3 - "${{ steps.definition.outputs.path }}" > build/meta.env <<'PY'
+          import re
+          import sys
+
+          import yaml
+
+          try:
+              with open(sys.argv[1], encoding="utf-8") as stream:
+                  image = (yaml.safe_load(stream) or {}).get("image", {}) or {}
+          except Exception:
+              image = {}
+
+          def clean(value, fallback):
+              value = re.sub(r"[^A-Za-z0-9._-]+", "-", str(value or "").strip())
+              value = value.strip("-._")[:40]
+              return value or fallback
+
+          print(f"IMAGE_DISTRO={clean(image.get('distribution'), 'image')}")
+          print(f"IMAGE_RELEASE={clean(image.get('release'), 'unknown')}")
+          print(f"IMAGE_VARIANT={clean(image.get('variant'), 'default')}")
+          PY
+
+          # shellcheck disable=SC1091
+          . build/meta.env
+
+          IMAGE_NAME="distrobuilder-${IMAGE_DISTRO}-${IMAGE_RELEASE}-${IMAGE_TYPE}-${ARCH}"
+          IMAGE_ALIAS="${IMAGE_DISTRO}-${IMAGE_RELEASE}-${ARCH}"
+
+          {
+            echo "IMAGE_DISTRO=${IMAGE_DISTRO}"
+            echo "IMAGE_RELEASE=${IMAGE_RELEASE}"
+            echo "IMAGE_VARIANT=${IMAGE_VARIANT}"
+            echo "IMAGE_NAME=${IMAGE_NAME}"
+            echo "IMAGE_ALIAS=${IMAGE_ALIAS}"
+          } >> "${GITHUB_ENV}"
+
+          echo "name=${IMAGE_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "alias=${IMAGE_ALIAS}" >> "${GITHUB_OUTPUT}"
+
+          cat build/meta.env
+          echo "IMAGE_NAME=${IMAGE_NAME}"
+          echo "IMAGE_ALIAS=${IMAGE_ALIAS}"
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum ./* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create release bundle
+        run: |
+          set -euo pipefail
+
+          bundle="${RUNNER_TEMP}/bundle"
+          rm -rf "${bundle}"
+          mkdir -p "${bundle}"
+
+          cp out/* "${bundle}/"
+          cp "${{ steps.definition.outputs.path }}" "${bundle}/image-definition.yaml"
+
+          case "${IMAGE_TYPE}" in
+            incus-container)
+              files="incus.tar.xz, rootfs.squashfs"
+              import_command="incus image import incus.tar.xz rootfs.squashfs --alias ${IMAGE_ALIAS}"
+              launch_command="incus launch ${IMAGE_ALIAS} mycontainer"
+              note="Container image: shares the host kernel."
+              ;;
+            incus-vm)
+              files="incus.tar.xz, disk.qcow2"
+              import_command="incus image import incus.tar.xz disk.qcow2 --alias ${IMAGE_ALIAS}"
+              launch_command="incus launch ${IMAGE_ALIAS} myvm --vm"
+              note="VM image: the definition must include the incus-agent generator for incus exec/file operations."
+              ;;
+            lxc)
+              files="meta.tar.xz, rootfs.tar.xz"
+              import_command="lxc-create -n mycontainer -t local -- --metadata meta.tar.xz --fstree rootfs.tar.xz"
+              launch_command="lxc-start -n mycontainer"
+              note="LXC image: for standalone LXC, not Incus."
+              ;;
+            rootfs)
+              files="rootfs.tar.xz"
+              import_command="mkdir -p /tmp/rootfs && tar -xJf rootfs.tar.xz -C /tmp/rootfs"
+              launch_command="chroot /tmp/rootfs /bin/sh"
+              note="Plain rootfs: no Incus/LXC metadata; pack it with pack-incus or pack-lxc if needed."
+              ;;
+          esac
+
+          cat > "${bundle}/README.txt" <<EOF
+          ${IMAGE_DISTRO} ${IMAGE_RELEASE} (${ARCH}) - ${IMAGE_TYPE}
+
+          Definition: ${DEFINITION_SOURCE}
+          Image alias: ${IMAGE_ALIAS}
+          Files: ${files}
+
+          ${note}
+
+          Verify:
+            sha256sum -c SHA256SUMS
+
+          Import:
+            ${import_command}
+
+          Start:
+            ${launch_command}
+          EOF
+
+          (cd "${bundle}" && zip -1 -r -q "${GITHUB_WORKSPACE}/out/${IMAGE_NAME}.zip" .)
+          ls -lh "out/${IMAGE_NAME}.zip"
+
+      - name: Write job summary
+        run: |
+          set -euo pipefail
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+          case "${IMAGE_TYPE}" in
+            incus-container)
+              files="incus.tar.xz, rootfs.squashfs"
+              import_command="incus image import incus.tar.xz rootfs.squashfs --alias ${IMAGE_ALIAS}"
+              launch_command="incus launch ${IMAGE_ALIAS} mycontainer"
+              ;;
+            incus-vm)
+              files="incus.tar.xz, disk.qcow2"
+              import_command="incus image import incus.tar.xz disk.qcow2 --alias ${IMAGE_ALIAS}"
+              launch_command="incus launch ${IMAGE_ALIAS} myvm --vm"
+              ;;
+            lxc)
+              files="meta.tar.xz, rootfs.tar.xz"
+              import_command="lxc-create -n mycontainer -t local -- --metadata meta.tar.xz --fstree rootfs.tar.xz"
+              launch_command="lxc-start -n mycontainer"
+              ;;
+            rootfs)
+              files="rootfs.tar.xz"
+              import_command="mkdir -p /tmp/rootfs && tar -xJf rootfs.tar.xz -C /tmp/rootfs"
+              launch_command="chroot /tmp/rootfs /bin/sh"
+              ;;
+          esac
+
+          {
+            echo "## ${IMAGE_DISTRO} ${IMAGE_RELEASE} (${ARCH}) - ${IMAGE_TYPE}"
+            echo
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 定义 | ${DEFINITION_SOURCE} |"
+            echo "| 架构 | ${ARCH} (${INCUS_ARCH}) |"
+            echo "| 产物 | ${files} |"
+            echo "| 镜像别名 | ${IMAGE_ALIAS} |"
+            echo
+            echo "### 导入"
+            echo
+            echo '```bash'
+            echo "${import_command}"
+            echo "${launch_command}"
+            echo '```'
+            echo
+            echo "### 文件"
+            echo
+            echo '```'
+            ls -lh out
+            echo '```'
+            echo
+            echo "### 下载"
+            echo
+            echo "\`${IMAGE_NAME}.zip\`（包含全部产物、定义和 SHA256SUMS）"
+          } >> "${summary}"
+
+      - name: Upload image
+        # Official upload-artifact@v4 is not Gitea-compatible. This fork is.
+        # For older Gitea versions without artifact v4 support, use v3 instead.
+        uses: https://github.com/ChristopherHX/gitea-upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.name }}
+          path: |
+            out/*
+            build/definition.yaml
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        if: ${{ inputs.publish_release == true || inputs.publish_release == 'true' }}
+        run: |
+          set -euo pipefail
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+          tag="${IMAGE_NAME}-$(date -u +%Y%m%d-%H%M%S)"
+
+          case "${tag}" in
+            ''|*[!A-Za-z0-9._-]*)
+              echo "::error::Invalid release tag: ${tag}"
+              exit 1
+              ;;
+          esac
+
+          notes="$(mktemp)"
+          {
+            echo "## ${IMAGE_DISTRO} ${IMAGE_RELEASE} (${ARCH})"
+            echo
+            echo "- Type: \`${IMAGE_TYPE}\`"
+            echo "- Definition: \`${DEFINITION_SOURCE}\`"
+            echo "- Alias: \`${IMAGE_ALIAS}\`"
+            echo
+            echo "See README.txt / image-definition.yaml in the bundle for import instructions."
+          } > "${notes}"
+
+          payload=$(python3 - "${tag}" "${IMAGE_DISTRO} ${IMAGE_RELEASE} ${IMAGE_TYPE} (${ARCH})" "${notes}" "${GITEA_SHA}" <<'PY'
+          import json
+          import sys
+
+          tag, title, notes_file, sha = sys.argv[1:5]
+          with open(notes_file, encoding="utf-8") as stream:
+              body = stream.read()
+
+          data = {"tag_name": tag, "name": title, "body": body}
+          if sha:
+              data["target_commitish"] = sha
+
+          print(json.dumps(data))
+          PY
+          )
+
+          response=$(curl -fsS -X POST \
+            -H "Authorization: token ${GITEA_TOKEN}" \
+            -H "Content-Type: application/json" \
+            "${GITEA_API_URL}/repos/${GITEA_REPOSITORY}/releases" \
+            -d "${payload}")
+
+          release_id=$(printf '%s' "${response}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+
+          files=(out/* build/definition.yaml)
+          for file in "${files[@]}"; do
+            name="$(basename "${file}")"
+            curl -fsS -X POST \
+              -H "Authorization: token ${GITEA_TOKEN}" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @"${file}" \
+              "${GITEA_API_URL}/repos/${GITEA_REPOSITORY}/releases/${release_id}/assets?name=${name}"
+          done
+
+          echo "RELEASE_TAG=${tag}" >> "${GITHUB_ENV}"
+          {
+            echo "### Release"
+            echo
+            echo "${GITEA_REPOSITORY_URL}/releases/tag/${tag}"
+          } >> "${summary}"
